@@ -2,6 +2,7 @@
 
 > Target environment: HarmonyOS (HongMeng Kernel), `aarch64`, musl libc.
 > This document explains how to build `dbx-web` and `dbx` (CLI) from source on this system and run DBX in Web mode.
+> Run the shell examples from the dbx source root, which is `upstream/dbx/` in dbx-ohos.
 
 ## 1. Summary
 
@@ -49,7 +50,6 @@ pnpm -v
 ### 3.3 Frontend dependencies
 
 ```bash
-cd /storage/Users/currentUser/GitProject/dbx
 pnpm install --frozen-lockfile
 ```
 
@@ -98,7 +98,6 @@ Replace every `rustls::crypto::aws_lc_rs` with `rustls::crypto::ring` in:
 - `src-tauri/src/lib.rs`
 
 ```bash
-cd /storage/Users/currentUser/GitProject/dbx
 sed -i 's/rustls::crypto::aws_lc_rs/rustls::crypto::ring/g' \
   crates/dbx-core/src/db/postgres.rs \
   crates/dbx-web/src/main.rs \
@@ -122,17 +121,15 @@ tar -xzf /tmp/dbx-browser.tar.gz
 mv dbx-linux-arm64-browser-static/dist .portable/dist
 ```
 
-The current project already has:
+The frontend assets are relative to the dbx source root:
 
 ```
-/storage/Users/currentUser/GitProject/dbx/.portable/dist
+./.portable/dist
 ```
 
 ## 6. Build dbx-web
 
 ```bash
-cd /storage/Users/currentUser/GitProject/dbx
-
 cargo build --release -p dbx-web \
   --no-default-features \
   --features duckdb-sidecar,mq-admin
@@ -149,8 +146,6 @@ The first build takes a long time (about 30+ minutes in this environment) becaus
 ## 7. Build the CLI
 
 ```bash
-cd /storage/Users/currentUser/GitProject/dbx
-
 cargo build --release -p dbx-cli --no-default-features
 ```
 
@@ -165,11 +160,11 @@ target/release/dbx
 ### 8.1 Run Web mode
 
 ```bash
-DBX_STATIC_DIR=/storage/Users/currentUser/GitProject/dbx/.portable/dist \
-DBX_DATA_DIR=/storage/Users/currentUser/GitProject/dbx/.portable/data \
+DBX_STATIC_DIR="$PWD/.portable/dist" \
+DBX_DATA_DIR="$PWD/.portable/data" \
 DBX_DISABLE_PASSWORD=1 \
 DBX_PORT=4224 \
-/storage/Users/currentUser/GitProject/dbx/target/release/dbx-web
+./target/release/dbx-web
 ```
 
 Open in a browser:
@@ -182,13 +177,13 @@ http://127.0.0.1:4224/
 
 ```bash
 # Help
-/storage/Users/currentUser/GitProject/dbx/target/release/dbx --help
+./target/release/dbx --help
 
 # Environment check
-/storage/Users/currentUser/GitProject/dbx/target/release/dbx doctor
+./target/release/dbx doctor
 
 # Example query
-/storage/Users/currentUser/GitProject/dbx/target/release/dbx query <connection> "select * from users limit 10;"
+./target/release/dbx query <connection> "select * from users limit 10;"
 ```
 
 ## 9. Verification
@@ -201,7 +196,7 @@ curl -I http://127.0.0.1:4224/
 curl http://127.0.0.1:4224/api/app-settings/pinned-tree-node-ids
 
 # CLI
-/storage/Users/currentUser/GitProject/dbx/target/release/dbx doctor --json
+./target/release/dbx doctor --json
 ```
 
 ## 10. Troubleshooting
@@ -222,7 +217,7 @@ kill <PID>
 Or use another port:
 
 ```bash
-DBX_PORT=4225 ... /storage/Users/currentUser/GitProject/dbx/target/release/dbx-web
+DBX_PORT=4225 ./target/release/dbx-web
 ```
 
 ### 10.2 The official static binary does not run

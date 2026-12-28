@@ -1007,7 +1007,7 @@ async function handleFloatingOpenFilesystem(payload: unknown) {
 }
 
 async function setupFloatingWindowEvents() {
-  if (!isDesktop || isDetachedWindowContext) return;
+  if (!isDesktop || !isTauriRuntime() || isDetachedWindowContext) return;
   const { listen } = await import("@tauri-apps/api/event");
   floatingEventUnlisteners.push(await listen(FLOATING_OPEN_WORKBENCH_EVENT, (message) => void handleFloatingOpenWorkbench(message.payload)));
   floatingEventUnlisteners.push(await listen(FLOATING_OPEN_FILESYSTEM_EVENT, (message) => void handleFloatingOpenFilesystem(message.payload)));
@@ -6427,7 +6427,7 @@ onUnmounted(() => {
         :database-type="queryEditorDdlDatabaseType"
         :dialect="queryEditorDdlDialect"
       />
-      <McpSqlApprovalDialog v-if="isDesktop && !isDetachedWindowContext" />
+      <McpSqlApprovalDialog v-if="isDesktop && isTauriRuntime() && !isDetachedWindowContext" />
       <QueryEditorObjectSourceDialog
         v-if="queryEditorObjectSourceTarget"
         v-model:open="showQueryEditorObjectSourceDialog"

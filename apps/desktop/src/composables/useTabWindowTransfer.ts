@@ -221,6 +221,18 @@ export function useTabWindowTransfer(options: { canCloseEmptyWindow?: () => bool
           /* Window events are unavailable in a browser preview. */
         }
       })();
+      void import("@tauri-apps/api/event")
+        .then(({ listen }) => listen(WORKSPACE_WINDOWS_CHANGED_EVENT, () => void refreshOtherTabWindows()))
+        .then(async (unlisten) => {
+          if (tabWindowTransferListenerUnmounted) {
+            unlisten();
+            return;
+          }
+          removeWorkspaceWindowChangeListener = unlisten;
+          await refreshOtherTabWindows();
+          if (!tabWindowTransferListenerUnmounted) await notifyTabWindowsChanged(await currentTabWindowLabel());
+        })
+        .catch(() => {});
     }
     tabWindowTransferListenerUnmounted = false;
     tabWindowInfoListenerUnmounted = false;
@@ -228,18 +240,6 @@ export function useTabWindowTransfer(options: { canCloseEmptyWindow?: () => bool
     void currentTabWindowLabel().then((label) => {
       currentWindowLabel.value = label;
     });
-    void import("@tauri-apps/api/event")
-      .then(({ listen }) => listen(WORKSPACE_WINDOWS_CHANGED_EVENT, () => void refreshOtherTabWindows()))
-      .then(async (unlisten) => {
-        if (tabWindowTransferListenerUnmounted) {
-          unlisten();
-          return;
-        }
-        removeWorkspaceWindowChangeListener = unlisten;
-        await refreshOtherTabWindows();
-        if (!tabWindowTransferListenerUnmounted) await notifyTabWindowsChanged(await currentTabWindowLabel());
-      })
-      .catch(() => {});
     void listenForTabWindowTransfer(handleIncomingTabWindowTransfer)
       .then((unlisten) => {
         if (tabWindowTransferListenerUnmounted) unlisten();

@@ -999,6 +999,32 @@ function setSqlLibraryMorphToBookmarkRef(el: unknown): void {
     <div ref="rightWrapper" data-toolbar-right-actions class="flex min-w-0 items-center gap-0.5 overflow-hidden">
       <PluginShortcutToolbar v-if="settingsStore.editorSettings.pluginShortcuts.enabled && settingsStore.editorSettings.pluginShortcuts.position === 'toolbar'" @layout-change="handlePluginToolbarLayout" /><template v-for="toolbarKey in orderedToolbarKeys.right" :key="toolbarKey"
         ><template v-if="toolbarKey === 'checkUpdates' && showToolbarUpdateEntry && !hideUpdateCheck">
+          <Tooltip>
+            <TooltipTrigger as-child>
+              <Button
+                data-toolbar-item="checkUpdates"
+                v-show="isRightItemVisible('checkUpdates')"
+                data-toolbar-update-trigger
+                :data-toolbar-update-action="hasUpdateAvailable ? '' : undefined"
+                :variant="hasUpdateAvailable ? 'default' : 'ghost'"
+                :size="hasUpdateAvailable ? 'sm' : 'icon'"
+                class="toolbar-action-button shrink-0"
+                :class="hasUpdateAvailable ? 'h-7 gap-1.5 px-2 text-xs' : 'relative h-8 w-8'"
+                :data-right-toolbar-label="hasUpdateAvailable ? undefined : t('updates.check')"
+                :aria-label="hasUpdateAvailable ? t('updates.updateAction') : t('updates.check')"
+                @click="emit('check-updates')"
+              >
+                <template v-if="hasUpdateAvailable">
+                  <CloudDownload class="h-3.5 w-3.5" />
+                  <span>{{ t("updates.updateAction") }}</span>
+                </template>
+                <ToolbarUpdateIcon v-else :available="false" />
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent>{{ updateTooltip }}</TooltipContent>
+          </Tooltip>
+        </template>
+        <Tooltip v-if="toolbarKey === 'immediateSync' && toolbarItems.immediateSync">
           <TooltipTrigger as-child>
             <Button
               data-toolbar-item="immediateSync"
@@ -1017,7 +1043,6 @@ function setSqlLibraryMorphToBookmarkRef(el: unknown): void {
           </TooltipTrigger>
           <TooltipContent>{{ t("toolbar.immediateSync") }}</TooltipContent>
         </Tooltip>
-        </template>
         <Tooltip v-if="toolbarKey === 'alwaysOnTop' && showAlwaysOnTopButton">
           <TooltipTrigger as-child>
             <Button

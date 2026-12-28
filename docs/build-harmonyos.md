@@ -2,6 +2,7 @@
 
 > 适用环境：HarmonyOS（HongMeng Kernel）、`aarch64`、musl libc。
 > 本文档记录如何在本机从源码构建 `dbx-web` 和 `dbx`（CLI），并运行 Web 模式。
+> Shell 示例从 dbx 源码根目录执行。在 dbx-ohos 项目中，该目录为 `upstream/dbx/`。
 
 ## 1. 结论
 
@@ -49,7 +50,6 @@ pnpm -v
 ### 3.3 项目前端依赖
 
 ```bash
-cd /storage/Users/currentUser/GitProject/dbx
 pnpm install --frozen-lockfile
 ```
 
@@ -95,7 +95,6 @@ mysql_async = { version = "0.37", default-features = false, features = ["default
 - `src-tauri/src/lib.rs`
 
 ```bash
-cd /storage/Users/currentUser/GitProject/dbx
 sed -i 's/rustls::crypto::aws_lc_rs/rustls::crypto::ring/g' \
   crates/dbx-core/src/db/postgres.rs \
   crates/dbx-web/src/main.rs \
@@ -119,17 +118,15 @@ tar -xzf /tmp/dbx-browser.tar.gz
 mv dbx-linux-arm64-browser-static/dist .portable/dist
 ```
 
-当前项目已经迁移到：
+前端资源位于 dbx 源码根目录下：
 
 ```
-/storage/Users/currentUser/GitProject/dbx/.portable/dist
+./.portable/dist
 ```
 
 ## 6. 构建 dbx-web
 
 ```bash
-cd /storage/Users/currentUser/GitProject/dbx
-
 cargo build --release -p dbx-web \
   --no-default-features \
   --features duckdb-sidecar,mq-admin
@@ -146,8 +143,6 @@ target/release/dbx-web
 ## 7. 构建 CLI
 
 ```bash
-cd /storage/Users/currentUser/GitProject/dbx
-
 cargo build --release -p dbx-cli --no-default-features
 ```
 
@@ -162,11 +157,11 @@ target/release/dbx
 ### 8.1 运行 Web 模式
 
 ```bash
-DBX_STATIC_DIR=/storage/Users/currentUser/GitProject/dbx/.portable/dist \
-DBX_DATA_DIR=/storage/Users/currentUser/GitProject/dbx/.portable/data \
+DBX_STATIC_DIR="$PWD/.portable/dist" \
+DBX_DATA_DIR="$PWD/.portable/data" \
 DBX_DISABLE_PASSWORD=1 \
 DBX_PORT=4224 \
-/storage/Users/currentUser/GitProject/dbx/target/release/dbx-web
+./target/release/dbx-web
 ```
 
 启动后浏览器访问：
@@ -179,13 +174,13 @@ http://127.0.0.1:4224/
 
 ```bash
 # 帮助
-/storage/Users/currentUser/GitProject/dbx/target/release/dbx --help
+./target/release/dbx --help
 
 # 环境自检
-/storage/Users/currentUser/GitProject/dbx/target/release/dbx doctor
+./target/release/dbx doctor
 
 # 查询示例
-/storage/Users/currentUser/GitProject/dbx/target/release/dbx query <connection> "select * from users limit 10;"
+./target/release/dbx query <connection> "select * from users limit 10;"
 ```
 
 ## 9. 验证
@@ -198,7 +193,7 @@ curl -I http://127.0.0.1:4224/
 curl http://127.0.0.1:4224/api/app-settings/pinned-tree-node-ids
 
 # CLI
-/storage/Users/currentUser/GitProject/dbx/target/release/dbx doctor --json
+./target/release/dbx doctor --json
 ```
 
 ## 10. 常见问题
@@ -219,7 +214,7 @@ kill <PID>
 或换端口：
 
 ```bash
-DBX_PORT=4225 ... /storage/Users/currentUser/GitProject/dbx/target/release/dbx-web
+DBX_PORT=4225 ./target/release/dbx-web
 ```
 
 ### 10.2 官方静态二进制无法运行
