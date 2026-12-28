@@ -114,3 +114,7 @@ dbx-devtest-connections.json
 # HarmonyOS local portable runtime data
 .portable/
 .wrangler/
+
+# Kylin 兼容构建产物
+dist-kylin/
+spark-paimon-merge.bundle

@@ -73,6 +73,25 @@ mod data_grid_extractor_openapi_tests {
     }
 }
 
+// End SSE streams when the embedded application stops.
+async fn close_event_streams(
+    axum::extract::State(shutdown): axum::extract::State<tokio_util::sync::CancellationToken>,
+    response: Response,
+) -> Response {
+    use futures::StreamExt;
+
+    let is_sse = response
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/event-stream"));
+    if !is_sse {
+        return response;
+    }
+    response.map(|body| axum::body::Body::from_stream(body.into_data_stream().take_until(shutdown.cancelled_owned())))
+}
+
 fn web_compression_predicate() -> impl Predicate {
     // XLSX exports are already compressed ZIP archives, so gzip would only add CPU overhead.
     DefaultPredicate::new().and(NotForContentType::const_new(XLSX_CONTENT_TYPE))
@@ -256,6 +275,35 @@ fn normalize_public_base_path(value: Option<String>) -> String {
     }
 }
 
+/// Response headers a security scanner expects on the browser build (#15439).
+///
+/// The bundle is served over whatever TLS the operator terminates in front of
+/// it, so the headers are unconditional: `Strict-Transport-Security` is ignored
+/// by browsers on plain HTTP and takes effect as soon as the client sees HTTPS.
+/// `X-XSS-Protection: 0` is the current recommendation (the legacy auditor is
+/// itself an XSS vector) while still answering scanners that only look for the
+/// header's presence.
+const SECURITY_RESPONSE_HEADERS: [(&str, &str); 7] = [
+    ("x-content-type-options", "nosniff"),
+    ("x-frame-options", "SAMEORIGIN"),
+    ("referrer-policy", "strict-origin-when-cross-origin"),
+    ("x-xss-protection", "0"),
+    ("x-download-options", "noopen"),
+    ("x-permitted-cross-domain-policies", "none"),
+    ("strict-transport-security", "max-age=31536000"),
+];
+
+/// Applies [`SECURITY_RESPONSE_HEADERS`] to every response, API and assets alike.
+async fn security_headers(request: Request<axum::body::Body>, next: middleware::Next) -> Response {
+    use axum::http::header::{HeaderName, HeaderValue};
+
+    let mut response = next.run(request).await;
+    for (name, value) in SECURITY_RESPONSE_HEADERS {
+        response.headers_mut().insert(HeaderName::from_static(name), HeaderValue::from_static(value));
+    }
+    response
+}
+
 fn add_public_base_path_redirect<S>(app: Router<S>, public_base_path: &str) -> Router<S>
 where
     S: Clone + Send + Sync + 'static,
@@ -406,14 +454,14 @@ pub async fn run_server() {
 }
 
 pub async fn run_server_with_shutdown(shutdown: CancellationToken) {
-    tracing_subscriber::fmt()
+    let _ = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| "dbx_web=info,tower_http=info".parse().unwrap()),
         )
-        .init();
+        .try_init();
 
-    rustls::crypto::ring::default_provider().install_default().expect("Failed to install rustls crypto provider");
+    let _ = rustls::crypto::ring::default_provider().install_default();
 
     // Data directory
     let data_dir = std::env::var("DBX_DATA_DIR").map(std::path::PathBuf::from).unwrap_or_else(|_| {
@@ -517,6 +565,7 @@ pub async fn run_server_with_shutdown(shutdown: CancellationToken) {
         password_viewer_enabled,
         password_hash: RwLock::new(password_hash),
         sessions: RwLock::new(HashSet::new()),
+        manual_transactions: Default::default(),
         sse_channels: RwLock::new(HashMap::new()),
         transfer_progress_channels: RwLock::new(HashMap::new()),
         table_import_channels: RwLock::new(HashMap::new()),
@@ -529,12 +578,23 @@ pub async fn run_server_with_shutdown(shutdown: CancellationToken) {
         captcha_mode: tokio::sync::RwLock::new(captcha_mode),
         captcha_env_locked,
         export_files: RwLock::new(HashMap::new()),
+        download_jobs: Default::default(),
         ssh_prompts: Arc::new(ssh_prompt::SshPromptHub::new()),
         migration_ready: Arc::new(AtomicBool::new(migration_ready)),
         web_mcp,
     });
 
     ssh_prompt::install_web_ssh_prompt_bridge(web_state.ssh_prompts.clone());
+    routes::sql_file::start_sql_file_cleanup(&web_state);
+    routes::connection::start_connection_idle_sweeper(&web_state);
+
+    let backup_root = std::env::var_os("DBX_BACKUP_ROOT")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| web_state.data_dir.join("backups"));
+    std::fs::create_dir_all(&backup_root).expect("Failed to create server backup root");
+    let backup_service = routes::scheduled_backup::service(&web_state).expect("Failed to resolve server backup root");
+    let backup_stop = shutdown.child_token();
+    let backup_worker = backup_service.start(backup_stop.clone());
 
     // API routes
     let api = Router::new()
@@ -555,14 +615,16 @@ pub async fn run_server_with_shutdown(shutdown: CancellationToken) {
         .route("/auth/setup", post(auth::setup).layer(DefaultBodyLimit::max(AUTH_BODY_LIMIT_BYTES)))
         .route("/auth/change-password", post(auth::change_password).layer(DefaultBodyLimit::max(AUTH_BODY_LIMIT_BYTES)))
         .route("/auth/logout", post(auth::logout))
-        // Health / readiness probe (used by the HarmonyOS launcher before loading the Web page)
+        // Health / readiness probe used by the embedded launcher.
         .route("/health", get(|| async { "ok" }))
         // Connection
         .route("/connection/test", post(routes::connection::test_connection))
         .route("/connection/test-info", post(routes::connection::test_connection_with_info))
+        .route("/connection/change-expired-password", post(routes::connection::change_expired_password))
         .route("/connection/parameters", post(routes::connection::connection_parameters))
         .route("/connection/test-ssh-tunnel", post(routes::connection::test_ssh_tunnel))
         .route("/connection/connect", post(routes::connection::connect_db))
+        .route("/connection/connect-info", post(routes::connection::connect_db_with_info))
         .route("/connection/database-info", post(routes::connection::connected_database_info))
         .route("/connection/database-info/save", post(routes::connection::save_connection_database_info))
         .route("/connection/write-unlock", post(routes::connection::unlock_connection_writes))
@@ -574,6 +636,7 @@ pub async fn run_server_with_shutdown(shutdown: CancellationToken) {
         .route("/connection/is-open", post(routes::connection::connection_is_open))
         .route("/connection/liveness-events", get(routes::connection::connection_liveness_events))
         .route("/connection/idle-closed-events", get(routes::connection::connection_idle_closed_events))
+        .route("/events", get(routes::events::app_events))
         .route("/connection/prewarm", post(routes::connection::prewarm_connection))
         .route("/connection/session-credential-status", post(routes::connection::session_credential_status))
         .route("/connection/forget-session-credential", post(routes::connection::forget_session_credential))
@@ -586,6 +649,7 @@ pub async fn run_server_with_shutdown(shutdown: CancellationToken) {
         .route("/connection/save", post(routes::connection::save_connections))
         .route("/connection/list", get(routes::connection::load_connections))
         .route("/connection/mcp/add", post(routes::connection::mcp_add_connection))
+        .route("/connection/mcp/update", post(routes::connection::mcp_update_connection))
         .route("/connection/mcp/duplicate", post(routes::connection::mcp_duplicate_connection))
         .route("/connection/mcp/remove", post(routes::connection::mcp_remove_connection))
         .route(
@@ -688,6 +752,7 @@ pub async fn run_server_with_shutdown(shutdown: CancellationToken) {
         .route("/schema/sqlserver/completion-context", get(routes::schema::get_sqlserver_completion_context))
         .route("/schema/doris/catalogs", get(routes::schema::list_doris_catalogs))
         .route("/schema/doris/catalog-databases", get(routes::schema::list_doris_catalog_databases))
+        .route("/schema/sqlserver/sidebar-databases", get(routes::schema::list_sqlserver_sidebar_databases))
         .route("/schema/sqlserver/linked-servers", get(routes::schema::list_sqlserver_linked_servers))
         .route("/schema/sqlserver/linked-server-catalogs", get(routes::schema::list_sqlserver_linked_server_catalogs))
         .route("/schema/sqlserver/linked-server-schemas", get(routes::schema::list_sqlserver_linked_server_schemas))
@@ -695,7 +760,9 @@ pub async fn run_server_with_shutdown(shutdown: CancellationToken) {
         .route("/schema/sqlserver/column-metadata", get(routes::schema::get_sqlserver_column_metadata))
         .route("/schema/mysql/auto-increment", get(routes::schema::get_mysql_table_auto_increment))
         .route("/schema/schemas", get(routes::schema::list_schemas))
+        .route("/schema/schema-infos", get(routes::schema::list_schema_infos))
         .route("/schema/tables", get(routes::schema::list_tables))
+        .route("/schema/table-children", get(routes::schema::list_table_children))
         .route("/schema/table-comment", get(routes::schema::get_table_comment))
         .route("/schema/objects", get(routes::schema::list_objects))
         .route("/schema/object-statistics", get(routes::schema::list_object_statistics))
@@ -719,9 +786,11 @@ pub async fn run_server_with_shutdown(shutdown: CancellationToken) {
             get(routes::schema::get_oracle_type_management_snapshot)
                 .post(routes::schema::read_oracle_type_management_snapshot),
         )
+        .route("/schema/table-metadata-batch", post(routes::schema::get_table_metadata_batch))
         .route("/schema/columns", get(routes::schema::list_columns))
         .route("/plugin/table-metadata", post(routes::schema::get_plugin_table_metadata))
         .route("/schema/all-columns", get(routes::schema::get_all_columns))
+        .route("/schema/schema-diff-metadata", post(routes::schema::get_schema_diff_metadata_batch))
         .route("/schema/data-types", get(routes::schema::list_data_types))
         .route("/schema/indexes", get(routes::schema::list_indexes))
         .route("/schema/reference-key-columns", get(routes::schema::list_reference_key_columns))
@@ -733,6 +802,7 @@ pub async fn run_server_with_shutdown(shutdown: CancellationToken) {
         .route("/schema/partitions", get(routes::schema::list_partitions))
         .route("/schema/table-partition-status", get(routes::schema::get_table_partition_status))
         .route("/schema/table-partitioning", get(routes::schema::get_table_partitioning))
+        .route("/schema/doris-partitions", get(routes::schema::list_doris_partitions))
         .route("/schema/invalid-indexes", get(routes::schema::list_invalid_indexes))
         .route("/schema/subpartitions", get(routes::schema::list_subpartitions))
         .route("/schema/functions", get(routes::schema::list_functions))
@@ -784,6 +854,8 @@ pub async fn run_server_with_shutdown(shutdown: CancellationToken) {
         .route("/query/execute-in-transaction", post(routes::query::execute_in_transaction))
         .route("/query/execute-script-2pc", post(routes::query::execute_script_with_2pc))
         .route("/query/analyze-sql-references", post(routes::query::analyze_sql_references))
+        .route("/query/analyze-sql-syntax", post(routes::query::analyze_sql_syntax))
+        .route("/query/analyze-sql-editor", post(routes::query::analyze_sql_editor))
         .route("/query/find-statement-at-cursor", post(routes::query::find_statement_at_cursor))
         .route("/query/prepare-pagination-plan", post(routes::query::prepare_query_pagination_execution_plan))
         .route("/query/build-sorted-sql", post(routes::query::build_sorted_query_sql))
@@ -806,6 +878,7 @@ pub async fn run_server_with_shutdown(shutdown: CancellationToken) {
         .route("/query/build-rename-object-sql", post(routes::query::build_rename_object_sql))
         .route("/query/build-rename-database-sql", post(routes::query::build_rename_database_sql))
         .route("/query/build-rename-database-preflight-sql", post(routes::query::build_rename_database_preflight_sql))
+        .route("/query/build-mysql-rename-database-sql", post(routes::query::build_mysql_rename_database_sql))
         .route("/query/build-create-database-sql", post(routes::query::build_create_database_sql))
         .route("/query/build-sqlite-attach-database-sql", post(routes::query::build_sqlite_attach_database_sql))
         .route("/query/build-drop-object-sql", post(routes::query::build_drop_object_sql))
@@ -826,6 +899,7 @@ pub async fn run_server_with_shutdown(shutdown: CancellationToken) {
             "/query/build-executable-object-source-statements",
             post(routes::query::build_executable_object_source_statements),
         )
+        .route("/query/build-new-object-source-statements", post(routes::query::build_new_object_source_statements))
         .route(
             "/query/validate-oracle-executable-object-source",
             post(routes::query::validate_oracle_executable_object_source),
@@ -923,6 +997,9 @@ pub async fn run_server_with_shutdown(shutdown: CancellationToken) {
         .route("/redis/scan-keys-batch", post(routes::redis::scan_keys_batch))
         .route("/redis/key-metadata-batch", post(routes::redis::key_metadata_batch))
         .route("/redis/scan-values", post(routes::redis::scan_values))
+        .route("/redis/value-scan/start", post(routes::redis::start_value_scan))
+        .route("/redis/value-scan/next", post(routes::redis::next_value_scan))
+        .route("/redis/value-scan/cancel", post(routes::redis::cancel_value_scan))
         .route("/redis/get-value", post(routes::redis::get_value))
         .route("/redis/get-raw-value", post(routes::redis::get_raw_value))
         .route("/redis/get-ttl", post(routes::redis::get_ttl))
@@ -951,6 +1028,10 @@ pub async fn run_server_with_shutdown(shutdown: CancellationToken) {
         .route("/redis/check-json-module", post(routes::redis::check_json_module))
         .route("/redis/set-ttl", post(routes::redis::set_ttl))
         .route("/redis/set-expire-at", post(routes::redis::set_expire_at))
+        .route(
+            "/redis/transfer-keys",
+            post(routes::redis::transfer_keys).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
         .route("/redis/set-keys-ttl", post(routes::redis::set_keys_ttl))
         .route("/redis/set-keys-expire-at", post(routes::redis::set_keys_expire_at))
         .route("/redis/delete-keys", post(routes::redis::delete_keys))
@@ -1151,6 +1232,7 @@ pub async fn run_server_with_shutdown(shutdown: CancellationToken) {
         .route("/vector/drop-collection", post(routes::vector::drop_collection))
         .route("/vector/rename-collection", post(routes::vector::rename_collection))
         .route("/mongo/create-database", post(routes::mongo::create_database))
+        .route("/mongo/create-collection", post(routes::mongo::create_collection))
         .route("/mongo/drop-database", post(routes::mongo::drop_database))
         .route("/mongo/drop-collection", post(routes::mongo::drop_collection))
         .route("/mongo/rename-collection", post(routes::mongo::rename_collection))
@@ -1283,6 +1365,8 @@ pub async fn run_server_with_shutdown(shutdown: CancellationToken) {
             "/saved-sql/{id}",
             get(routes::saved_sql::load_saved_sql_file).delete(routes::saved_sql::delete_saved_sql_file),
         )
+        .route("/saved-sql/files/targets", post(routes::saved_sql::update_saved_sql_targets))
+        .route("/saved-sql/{id}/restore-location", post(routes::saved_sql::restore_saved_sql_file_location))
         .route("/saved-sql/{id}/default-content", post(routes::saved_sql::save_default_query_content))
         .route("/saved-sql/folders", post(routes::saved_sql::save_saved_sql_folder))
         .route("/saved-sql/folders/{id}", delete(routes::saved_sql::delete_saved_sql_folder))
@@ -1296,6 +1380,8 @@ pub async fn run_server_with_shutdown(shutdown: CancellationToken) {
         .route("/ai/config-item", post(routes::ai::save_ai_config_item))
         .route("/ai/config/{config_id}", delete(routes::ai::delete_ai_config))
         .route("/ai/conversation", post(routes::ai::save_ai_conversation))
+        .route("/ai/conversation/plugin-connections", post(routes::ai::update_ai_conversation_plugin_connections))
+        .route("/ai/conversation/pin", post(routes::ai::save_ai_conversation_pin))
         .route("/ai/conversations", get(routes::ai::load_ai_conversations))
         .route("/ai/conversation/{id}", delete(routes::ai::delete_ai_conversation))
         .route("/ai/complete", post(routes::ai::ai_complete))
@@ -1334,11 +1420,14 @@ pub async fn run_server_with_shutdown(shutdown: CancellationToken) {
         .route("/export/database", post(routes::database_export::start_database_export))
         .route("/export/database/progress/{exportId}", get(routes::database_export::database_export_progress))
         .route("/export/database/cancel", post(routes::database_export::cancel_database_export))
-        .route("/export/database/download/{exportId}", get(routes::database_export::database_export_download))
+        .route("/export/database/download/{exportId}", routes::database_export::download_route())
         // Table export
         .route("/export/table", post(routes::table_export::start_table_export))
         .route("/export/table/progress/{exportId}", get(routes::table_export::table_export_progress))
-        .route("/export/table/download/{exportId}", get(routes::table_export::table_export_download))
+        .route(
+            "/export/table/download/{exportId}",
+            get(routes::table_export::table_export_download).head(routes::export_download::reject_download_head),
+        )
         .route("/export/table/cancel", post(routes::table_export::cancel_table_export))
         // Query result export
         .route("/export/query-result", post(routes::query_result_export::start_query_result_export))
@@ -1348,7 +1437,8 @@ pub async fn run_server_with_shutdown(shutdown: CancellationToken) {
         )
         .route(
             "/export/query-result/download/{exportId}",
-            get(routes::query_result_export::query_result_export_download),
+            get(routes::query_result_export::query_result_export_download)
+                .head(routes::export_download::reject_download_head),
         )
         .route("/export/query-result/cancel", post(routes::query_result_export::cancel_query_result_export))
         // SQL file
@@ -1376,6 +1466,8 @@ pub async fn run_server_with_shutdown(shutdown: CancellationToken) {
             )),
         )
         .route("/import/preview-source", post(routes::table_import::preview_uploaded_import))
+        .route("/import/preview-write-sql", post(routes::table_import::preview_import_write_sql))
+        .route("/import/create-table-sql", post(routes::table_import::preview_create_table_sql))
         .route("/import/source/release", post(routes::table_import::release_import_source))
         .route("/import/execute", post(routes::table_import::execute_import))
         .route("/import/progress/{importId}", get(routes::table_import::import_progress))
@@ -1464,6 +1556,13 @@ pub async fn run_server_with_shutdown(shutdown: CancellationToken) {
         .route("/cloud-sync/catalog/local", post(routes::cloud_sync::cloud_sync_local_catalog))
         .route("/cloud-sync/webdav/inspect", post(routes::cloud_sync::webdav_sync_inspect))
         .route("/cloud-sync/webdav/download", post(routes::cloud_sync::webdav_sync_download))
+        .route("/cloud-sync/s3/test", post(routes::cloud_sync::s3_sync_test))
+        .route("/cloud-sync/s3/secret-status", post(routes::cloud_sync::s3_secret_status))
+        .route("/cloud-sync/s3/save-secret", post(routes::cloud_sync::save_s3_saved_secret))
+        .route("/cloud-sync/s3/forget-secret", post(routes::cloud_sync::forget_s3_saved_secret))
+        .route("/cloud-sync/s3/upload", post(routes::cloud_sync::s3_sync_upload))
+        .route("/cloud-sync/s3/inspect", post(routes::cloud_sync::s3_sync_inspect))
+        .route("/cloud-sync/s3/download", post(routes::cloud_sync::s3_sync_download))
         .route("/cloud-sync/snippet/test", post(routes::cloud_sync::snippet_sync_test))
         .route("/cloud-sync/snippet/token-status", post(routes::cloud_sync::snippet_token_status))
         .route("/cloud-sync/snippet/save-token", post(routes::cloud_sync::save_snippet_saved_token))
@@ -1489,8 +1588,6 @@ pub async fn run_server_with_shutdown(shutdown: CancellationToken) {
         .layer(middleware::from_fn_with_state(web_state.clone(), auth::auth_middleware))
         .with_state(web_state.clone());
 
-    // Build app
-
     // MCP Streamable HTTP server (native MCP over the same local port)
     let mcp_session_manager = Arc::new(LocalSessionManager::default());
     let mcp_config = StreamableHttpServerConfig::default()
@@ -1513,6 +1610,9 @@ pub async fn run_server_with_shutdown(shutdown: CancellationToken) {
     let static_dir = std::env::var_os("DBX_STATIC_DIR").map(std::path::PathBuf::from);
     app = app.route_service("/mcp", mcp_service);
     app = mount_public_base_path(app, &public_base_path, static_dir.as_deref());
+    app = app
+        .layer(middleware::map_response_with_state(shutdown.clone(), close_event_streams))
+        .layer(middleware::from_fn(security_headers));
 
     // Bind address
     //
@@ -1545,6 +1645,10 @@ pub async fn run_server_with_shutdown(shutdown: CancellationToken) {
         })
         .await
         .expect("Server error");
+    backup_stop.cancel();
+    if tokio::time::timeout(std::time::Duration::from_secs(5), backup_worker).await.is_err() {
+        tracing::error!("Scheduled backup worker did not stop within 5 seconds");
+    }
     shutdown_state.shutdown(std::time::Duration::from_secs(3)).await;
 }
 
@@ -1795,7 +1899,7 @@ async fn migration_gate(
     let allowed = suffix.is_some_and(|path| {
         matches!(
             path,
-            "migration/status" | "migration/start" | "migration/retry" | "migration/cleanup-backups" | "ping"
+            "migration/status" | "migration/start" | "migration/retry" | "migration/cleanup-backups" | "ping" | "health"
         ) || path.starts_with("auth/")
     });
     if !allowed && !state.migration_ready.load(Ordering::Acquire) {

@@ -338,11 +338,7 @@ pub fn sql_references_disallowed_database_for_connection(
     active_database: &str,
     allowed_databases: &[String],
 ) -> bool {
-    let static_postgres_query = matches!(connection.db_type, DatabaseType::Postgres)
-        && connection
-            .driver_profile
-            .as_deref()
-            .is_none_or(|profile| profile.is_empty() || profile.eq_ignore_ascii_case("postgres"))
+    let static_postgres_query = connection.db_type.is_native_postgres_profile(connection.driver_profile.as_deref())
         && has_static_postgres_query_structure(sql);
     sql_database_scope_is_disallowed(
         sql,
@@ -562,11 +558,9 @@ fn tokenize_scope_query(dialect: &dyn Dialect, sql: &str) -> Option<Vec<Token>> 
 /// collect the tables directly, including comma joins inside any query block.
 fn static_mysql_cte_qualifiers(sql: &str, db_type: &DatabaseType) -> Option<HashSet<String>> {
     if !matches!(db_type, DatabaseType::Mysql | DatabaseType::Doris)
-        || first_keyword(sql).as_deref() != Some("with")
         || sql.contains(['\\', '"', '#', '$'])
         || sql.contains("/*")
         || sql.contains("--")
-        || crate::query_execution_sql::is_write_sql_for_database(sql, *db_type)
     {
         return None;
     }
@@ -574,14 +568,33 @@ fn static_mysql_cte_qualifiers(sql: &str, db_type: &DatabaseType) -> Option<Hash
     // Those inputs keep the existing conservative scan.
     let dialect = MySqlDialect {};
     let statements = Parser::new(&dialect).with_tokens(tokenize_scope_query(&dialect, sql)?).parse_statements().ok()?;
-    let [Statement::Query(query)] = statements.as_slice() else {
-        return None;
-    };
+    let query = static_mysql_cte_query(statements.as_slice())?;
     query.with.as_ref()?;
     let mut scope = StaticMysqlCteScope::default();
-    match statements.visit(&mut scope) {
+    match query.visit(&mut scope) {
         ControlFlow::Continue(()) => Some(scope.qualifiers),
         ControlFlow::Break(()) => None,
+    }
+}
+
+/// Returns the query whose CTE definitions can be trusted for a static scope
+/// proof.
+///
+/// Besides a plain `WITH … SELECT`, MCP callers send `EXPLAIN WITH …` and
+/// `INSERT INTO … WITH … SELECT`. Both keep the same `Query` node, so the
+/// visitor can prove their CTE names instead of falling back to the legacy
+/// FROM scan, which crossed the CTE boundary and rejected these statements
+/// as out of scope (#15288).
+fn static_mysql_cte_query(statements: &[Statement]) -> Option<&Query> {
+    match statements {
+        [Statement::Query(query)] => Some(query),
+        [Statement::Explain { statement, .. }] => match statement.as_ref() {
+            Statement::Query(query) => Some(query),
+            Statement::Insert(insert) => insert.source.as_deref(),
+            _ => None,
+        },
+        [Statement::Insert(insert)] => insert.source.as_deref(),
+        _ => None,
     }
 }
 
@@ -922,7 +935,7 @@ struct SqlScanLexerRules {
     hash_line_comments: bool,
     /// A backslash escapes the next character inside an ordinary `'...'` string.
     backslash_escaped_quotes: bool,
-    /// `E'...'` literals escape with a backslash (PostgreSQL family).
+    /// `E'...'` literals escape with a backslash (PostgreSQL family and DuckDB).
     postgres_escape_strings: bool,
     /// `q'...'` / `nq'...'` alternative-quoted literals (Oracle family).
     oracle_alternative_quotes: bool,
@@ -954,12 +967,12 @@ impl SqlScanLexerRules {
         Self {
             hash_line_comments: mysql_family,
             // Only claim the escape where the engine has it: MySQL, and
-            // PostgreSQL inside `E'...'`. Everywhere else a literal backslash can
+            // PostgreSQL and DuckDB inside `E'...'`. Elsewhere a literal backslash can
             // only make this scan see more text, which asks for confirmation
             // sooner instead of hiding a write. (`ClickHouse` and Hive do escape,
             // so they may ask once too often — the safe direction here.)
             backslash_escaped_quotes: mysql_family,
-            postgres_escape_strings: postgres_family,
+            postgres_escape_strings: postgres_family || matches!(db_type, DatabaseType::DuckDb),
             oracle_alternative_quotes: oracle_family,
         }
     }
@@ -1247,8 +1260,10 @@ mod tests {
             transport_layers: vec![],
             connect_timeout_secs: 10,
             query_timeout_secs: 30,
+            write_timeout_secs: 0,
             idle_timeout_secs: 60,
             manual_transaction_timeout_secs: 300,
+            mysql_connection_limit: 0,
             idle_disconnect_secs: 0,
             keepalive_interval_secs: 30,
             ssl: false,
@@ -1287,6 +1302,7 @@ mod tests {
             is_production: false,
             production_databases: vec!["prod_app".to_string()],
             production_badge_scope: None,
+            watermark: None,
             database_info: None,
         }
     }
@@ -1352,12 +1368,14 @@ mod tests {
     }
 
     #[test]
-    fn scans_postgres_strings_by_the_dialect_lexer_rules() {
-        let plain = sql_target_safety_text(r#"SELECT 'dir\'; DELETE FROM users;"#, &DatabaseType::Postgres);
-        assert!(plain.text.contains("DELETE FROM users"), "{}", plain.text);
+    fn scans_postgres_and_duckdb_strings_by_the_dialect_lexer_rules() {
+        for dialect in [DatabaseType::Postgres, DatabaseType::DuckDb] {
+            let plain = sql_target_safety_text(r#"SELECT 'dir\'; DELETE FROM users;"#, &dialect);
+            assert!(plain.text.contains("DELETE FROM users"), "{}", plain.text);
 
-        let escape_string = sql_target_safety_text(r#"SELECT E'it\'s; DELETE FROM users;'"#, &DatabaseType::Postgres);
-        assert!(!escape_string.text.contains("DELETE FROM users"), "{}", escape_string.text);
+            let escape_string = sql_target_safety_text(r#"SELECT E'it\'s; DELETE FROM users;'"#, &dialect);
+            assert!(!escape_string.text.contains("DELETE FROM users"), "{}", escape_string.text);
+        }
     }
 
     #[test]
@@ -1480,11 +1498,12 @@ mod tests {
         connection.db_type = DatabaseType::Postgres;
         let allowed = vec!["reporting".to_string()];
         let cte = "WITH c AS (SELECT id FROM public.users) SELECT id, 2 FROM c";
-        for profile in [None, Some(""), Some("postgres"), Some("POSTGRES")] {
+        for profile in [None, Some(""), Some("postgres"), Some("POSTGRES"), Some("polardb-postgres")] {
             connection.driver_profile = profile.map(str::to_string);
             assert!(
                 !super::sql_references_disallowed_database_for_connection(cte, &connection, "reporting", &allowed,)
             );
+            assert!(super::sql_references_disallowed_database_for_connection(cte, &connection, "production", &allowed));
         }
         for profile in ["cockroachdb", "unknown-profile"] {
             connection.driver_profile = Some(profile.to_string());
@@ -1761,6 +1780,42 @@ mod tests {
                 connection_scope_rejects(sql, &db_type, "reporting", &allowed),
                 "non-PostgreSQL query changed behavior ({db_type:?}): {sql}"
             );
+        }
+    }
+
+    #[test]
+    fn mysql_cte_scope_proof_covers_explain_and_insert_forms() {
+        // Doris MCP callers send `EXPLAIN WITH …` and `INSERT INTO … WITH …`.
+        // Both wrap the same query block, so the static CTE proof must reach
+        // them instead of falling back to the legacy FROM scan (#15288).
+        let allowed = vec!["reporting".to_string()];
+        for sql in [
+            "EXPLAIN WITH a AS (SELECT 1 AS id), b AS (SELECT id FROM a), c AS (SELECT id FROM b) SELECT id FROM c LIMIT 1",
+            "EXPLAIN ANALYZE WITH a AS (SELECT 1 AS id) SELECT id FROM a",
+            "INSERT INTO logs (id) WITH a AS (SELECT 1 AS id), b AS (SELECT id FROM a) SELECT id FROM b",
+            "EXPLAIN INSERT INTO logs (id) WITH a AS (SELECT 1 AS id) SELECT id FROM a",
+        ] {
+            for db_type in [DatabaseType::Doris, DatabaseType::Mysql] {
+                assert!(
+                    !connection_scope_rejects(sql, &db_type, "reporting", &allowed),
+                    "static CTE proof missed a supported form ({db_type:?}): {sql}"
+                );
+            }
+        }
+        for sql in [
+            "EXPLAIN WITH a AS (SELECT id FROM production.users) SELECT id FROM a",
+            "INSERT INTO logs (id) WITH a AS (SELECT id FROM production.users) SELECT id FROM a",
+            "WITH a AS (SELECT id FROM production.users) SELECT id FROM a",
+            // A UNION body is not part of the static proof; the legacy scan
+            // must keep rejecting the cross-database branch.
+            "INSERT INTO logs (id) WITH a AS (SELECT 1 AS id) SELECT id FROM a UNION SELECT id FROM production.users",
+        ] {
+            for db_type in [DatabaseType::Doris, DatabaseType::Mysql] {
+                assert!(
+                    connection_scope_rejects(sql, &db_type, "reporting", &allowed),
+                    "cross-database CTE reference was accepted ({db_type:?}): {sql}"
+                );
+            }
         }
     }
 

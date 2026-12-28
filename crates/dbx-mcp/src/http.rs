@@ -354,6 +354,12 @@ mod tests {
             self.disconnects.fetch_add(1, Ordering::SeqCst);
             Ok(true)
         }
+        async fn update_connection_credentials_for_mcp(
+            &self,
+            _update: dbx_core::storage::McpConnectionCredentialUpdate,
+        ) -> Result<dbx_core::storage::McpUpdateConnectionsResult, String> {
+            Err("unused".to_string())
+        }
         async fn duplicate_connection_for_mcp(
             &self,
             _source_id: &str,
@@ -374,7 +380,7 @@ mod tests {
         // configured" panic when tests build reqwest clients in workspace
         // builds where multiple rustls crypto features are present; the
         // install is idempotent, so subsequent calls are no-ops.
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let address = listener.local_addr().unwrap();
         let cancellation = CancellationToken::new();
